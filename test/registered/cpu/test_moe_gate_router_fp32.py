@@ -74,6 +74,27 @@ class TestMoEGateRouterFP32(unittest.TestCase):
             )
         )
 
+        topk_weights, topk_ids = torch.ops.sgl_kernel.grouped_topk_cpu(
+            hidden_states,
+            logits,
+            1,
+            True,
+            8,
+            1,
+            0,
+            None,
+            None,
+        )
+        self.assertEqual(topk_weights.dtype, torch.float32)
+        self.assertEqual(topk_ids.dtype, torch.int32)
+        self.assertTrue(
+            torch.equal(
+                topk_ids,
+                torch.ones((hidden_states.shape[0], 1), dtype=torch.int32),
+            )
+        )
+        torch.testing.assert_close(topk_weights, torch.ones_like(topk_weights))
+
     def test_fp32_weight_stays_unpacked_and_uses_fp32_fallback(self):
         hidden_states, weight = self._near_tie_inputs(torch.float32)
         raw_weight = weight.clone()
