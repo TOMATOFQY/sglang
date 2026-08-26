@@ -14,7 +14,7 @@ from sglang.srt.utils import use_intel_amx_backend
 )
 class TestMoEGateRouterFP32(unittest.TestCase):
     hidden_size = 32
-    num_experts = 2
+    num_experts = 64
 
     def _make_gate(self, weight: torch.Tensor) -> MoEGate:
         config = types.SimpleNamespace(
@@ -29,9 +29,10 @@ class TestMoEGateRouterFP32(unittest.TestCase):
 
     def _near_tie_inputs(self, dtype: torch.dtype):
         hidden_states = torch.ones((5, self.hidden_size), dtype=torch.bfloat16)
-        weight = torch.ones(
+        weight = -torch.ones(
             (self.num_experts, self.hidden_size), dtype=dtype
         )
+        weight[:2].fill_(1)
         # The expert-1 score is larger in FP32 accumulation, while both scores
         # round to the same BF16 value at this magnitude.
         weight[1, 0] = torch.nextafter(
@@ -48,6 +49,7 @@ class TestMoEGateRouterFP32(unittest.TestCase):
 
         self.assertTrue(use_intel_amx_backend(gate))
         self.assertEqual(gate.weight.dtype, torch.bfloat16)
+        self.assertFalse(torch.equal(gate.weight, raw_weight))
         logits = gate(hidden_states)
         expected = F.linear(hidden_states.float(), raw_weight.float(), None)
 
