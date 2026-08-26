@@ -106,6 +106,46 @@ class TestGemm(CustomTestCase):
                 mat1, packed_mat2, None, True, torch.float32
             )
 
+    def test_weight_packed_linear_compile_fake_out_dtype(self):
+        from sglang.srt.model_executor.cpu_graph_runner import register_fake_ops
+
+        register_fake_ops(tp_size=1)
+
+        def linear_outputs(mat1, mat2):
+            legacy = torch.ops.sgl_kernel.weight_packed_linear(
+                mat1, mat2, None, False
+            )
+            fp32 = torch.ops.sgl_kernel.weight_packed_linear(
+                mat1,
+                mat2,
+                None,
+                False,
+                out_dtype=torch.float32,
+            )
+            return legacy, fp32
+
+        M, N, K = 3, 64, 32
+        meta_mat1 = torch.empty((M, K), dtype=torch.bfloat16, device="meta")
+        meta_mat2 = torch.empty((N, K), dtype=torch.bfloat16, device="meta")
+        meta_legacy, meta_fp32 = linear_outputs(meta_mat1, meta_mat2)
+        self.assertEqual(meta_legacy.shape, (M, N))
+        self.assertEqual(meta_legacy.dtype, torch.bfloat16)
+        self.assertEqual(meta_fp32.shape, (M, N))
+        self.assertEqual(meta_fp32.dtype, torch.float32)
+
+        compiled = torch.compile(linear_outputs, backend="eager", fullgraph=True)
+        mat1 = torch.randn((M, K), dtype=torch.bfloat16)
+        mat2 = torch.randn((N, K), dtype=torch.bfloat16)
+        legacy, fp32 = compiled(mat1, mat2)
+        ref = torch.matmul(mat1.float(), mat2.float().t())
+
+        self.assertEqual(legacy.dtype, torch.bfloat16)
+        self.assertEqual(fp32.dtype, torch.float32)
+        torch.testing.assert_close(
+            legacy, ref.bfloat16(), atol=precision[torch.bfloat16], rtol=0
+        )
+        torch.testing.assert_close(fp32, ref, atol=1e-3, rtol=1e-4)
+
     @parametrize(
         M=[1, 8, 32, 1024],
         N=[12, 1],
