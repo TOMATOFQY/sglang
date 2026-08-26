@@ -7,6 +7,9 @@ import torch.nn.functional as F
 
 from sglang.srt.models.deepseek_v2 import MoEGate
 from sglang.srt.utils import use_intel_amx_backend
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=9, suite="base-b-test-cpu")
 
 
 @unittest.skipUnless(
