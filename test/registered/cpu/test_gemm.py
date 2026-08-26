@@ -72,6 +72,41 @@ class TestGemm(CustomTestCase):
         torch.testing.assert_close(ref, out2, atol=atol, rtol=rtol)
 
     @parametrize(
+        M=[1, 4, 5, 33],
+        N=[64, 160, 256],
+        K=[32, 96, 32 * 17],
+        has_bias=[False, True],
+    )
+    def test_bf16_gemm_fp32_output(self, M, N, K, has_bias):
+        mat1 = torch.randn(M, K, dtype=torch.bfloat16)
+        mat2 = torch.randn(N, K, dtype=torch.bfloat16)
+        bias = torch.randn(N, dtype=torch.float32) if has_bias else None
+
+        ref = torch.matmul(mat1.float(), mat2.float().t())
+        if bias is not None:
+            ref.add_(bias)
+
+        packed_mat2 = torch.ops.sgl_kernel.convert_weight_packed(mat2)
+        out = torch.ops.sgl_kernel.weight_packed_linear(
+            mat1, packed_mat2, bias, True, torch.float32
+        )
+
+        self.assertEqual(out.dtype, torch.float32)
+        torch.testing.assert_close(ref, out, atol=1e-3, rtol=1e-4)
+
+    def test_bf16_gemm_fp32_output_rejects_fp16_input(self):
+        mat1 = torch.randn(5, 32, dtype=torch.float16)
+        mat2 = torch.randn(64, 32, dtype=torch.float16)
+        packed_mat2 = torch.ops.sgl_kernel.convert_weight_packed(mat2)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "only supports an explicit out_dtype for BF16 input"
+        ):
+            torch.ops.sgl_kernel.weight_packed_linear(
+                mat1, packed_mat2, None, True, torch.float32
+            )
+
+    @parametrize(
         M=[1, 8, 32, 1024],
         N=[12, 1],
         K=[32 * 16],

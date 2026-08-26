@@ -332,6 +332,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_weight_packed_scale_zp(
 at::Tensor
 weight_packed_linear(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at::Tensor>& bias, bool is_vnni);
 
+at::Tensor weight_packed_linear_out_dtype(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    const std::optional<at::Tensor>& bias,
+    bool is_vnni,
+    const std::optional<at::ScalarType>& out_dtype);
+
 // gemm fusion
 at::Tensor fused_linear_sigmoid_mul(
     at::Tensor& mat1,
@@ -782,8 +789,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
 #endif
 
   // gemm
-  m.def("weight_packed_linear(Tensor mat1, Tensor mat2, Tensor? bias, bool is_vnni) -> Tensor");
-  m.impl("weight_packed_linear", torch::kCPU, &weight_packed_linear);
+  m.def(
+      "weight_packed_linear(Tensor mat1, Tensor mat2, Tensor? bias, bool is_vnni, ScalarType? out_dtype=None) -> "
+      "Tensor");
+  m.impl("weight_packed_linear", torch::kCPU, &weight_packed_linear_out_dtype);
 
   // gemm fusion
   m.def(

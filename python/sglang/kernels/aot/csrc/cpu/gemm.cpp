@@ -120,6 +120,12 @@ inline void copy_stub(scalar_t* __restrict__ out, const float* __restrict__ inpu
   }
 }
 
+inline void copy_stub(float* __restrict__ out, const float* __restrict__ input, int64_t size) {
+  for (int64_t d = 0; d < size; ++d) {
+    out[d] = input[d];
+  }
+}
+
 template <typename scalar_t>
 inline void copy_stub(float* __restrict__ out, const scalar_t* __restrict__ input, int64_t size) {
   using bVec = at::vec::Vectorized<scalar_t>;
@@ -158,6 +164,13 @@ inline void copy_add_stub(
   }
 }
 
+inline void
+copy_add_stub(float* __restrict__ out, const float* __restrict__ input, const float* __restrict__ bias, int64_t size) {
+  for (int64_t d = 0; d < size; ++d) {
+    out[d] = input[d] + bias[d];
+  }
+}
+
 template <typename scalar_t, bool has_bias>
 inline void scalar_sigmoid_and_mul(
     scalar_t* __restrict__ out,
@@ -186,12 +199,12 @@ inline void scalar_sigmoid_and_mul(
   }
 }
 
-template <typename scalar_t, bool has_bias, int BLOCK_M, int BLOCK_N>
+template <typename scalar_t, typename output_t, bool has_bias, int BLOCK_M, int BLOCK_N>
 struct tinygemm_kernel_nn {
   static inline void apply(
       const scalar_t* __restrict__ A,
       const scalar_t* __restrict__ B,
-      scalar_t* __restrict__ C,
+      output_t* __restrict__ C,
       const float* __restrict__ bias,
       int64_t K,
       int64_t lda,
@@ -202,12 +215,12 @@ struct tinygemm_kernel_nn {
 };
 
 #if defined(CPU_CAPABILITY_AVX512)
-template <bool has_bias, int BLOCK_M, int BLOCK_N>
-struct tinygemm_kernel_nn<at::BFloat16, has_bias, BLOCK_M, BLOCK_N> {
+template <typename output_t, bool has_bias, int BLOCK_M, int BLOCK_N>
+struct tinygemm_kernel_nn<at::BFloat16, output_t, has_bias, BLOCK_M, BLOCK_N> {
   static inline void apply(
       const at::BFloat16* __restrict__ A,
       const at::BFloat16* __restrict__ B,
-      at::BFloat16* __restrict__ C,
+      output_t* __restrict__ C,
       const float* __restrict__ bias,
       int64_t K,
       int64_t lda,
@@ -261,16 +274,21 @@ struct tinygemm_kernel_nn<at::BFloat16, has_bias, BLOCK_M, BLOCK_N> {
     auto storec = [&](auto i) {
       constexpr int row = i / COLS;
       constexpr int col = i % COLS;
-      // for COLS = 2, 4 use 512bit store
-      // for COLS = 1, 3 use 256bit store
-      if constexpr (COLS % 2 == 0) {
-        if constexpr (col % 2 == 0) {
-          _mm512_storeu_si512(
-              reinterpret_cast<__m512i*>((C + row * ldc + col * 16)),
-              (__m512i)(_mm512_cvtne2ps_pbh(vc[row * COLS + col + 1], vc[row * COLS + col])));
-        }
+      if constexpr (std::is_same_v<output_t, float>) {
+        _mm512_storeu_ps(C + row * ldc + col * 16, vc[i]);
       } else {
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(C + row * ldc + col * 16), (__m256i)(_mm512_cvtneps_pbh(vc[i])));
+        // for COLS = 2, 4 use 512bit store
+        // for COLS = 1, 3 use 256bit store
+        if constexpr (COLS % 2 == 0) {
+          if constexpr (col % 2 == 0) {
+            _mm512_storeu_si512(
+                reinterpret_cast<__m512i*>((C + row * ldc + col * 16)),
+                (__m512i)(_mm512_cvtne2ps_pbh(vc[row * COLS + col + 1], vc[row * COLS + col])));
+          }
+        } else {
+          _mm256_storeu_si256(
+              reinterpret_cast<__m256i*>(C + row * ldc + col * 16), (__m256i)(_mm512_cvtneps_pbh(vc[i])));
+        }
       }
     };
     Unroll<ROWS * COLS>{}(storec);
@@ -278,23 +296,23 @@ struct tinygemm_kernel_nn<at::BFloat16, has_bias, BLOCK_M, BLOCK_N> {
 };
 #endif
 
-#define LAUNCH_TINYGEMM_KERNEL_NN(MB_SIZE, NB_SIZE)                \
-  tinygemm_kernel_nn<scalar_t, has_bias, MB_SIZE, NB_SIZE>::apply( \
-      A + mb_start * lda,                                          \
-      B + nb_start * 2,                                            \
-      C + mb_start * ldc + nb_start,                               \
-      has_bias ? bias + nb_start : nullptr,                        \
-      K,                                                           \
-      lda,                                                         \
-      ldb,                                                         \
+#define LAUNCH_TINYGEMM_KERNEL_NN(MB_SIZE, NB_SIZE)                          \
+  tinygemm_kernel_nn<scalar_t, output_t, has_bias, MB_SIZE, NB_SIZE>::apply( \
+      A + mb_start * lda,                                                    \
+      B + nb_start * 2,                                                      \
+      C + mb_start * ldc + nb_start,                                         \
+      has_bias ? bias + nb_start : nullptr,                                  \
+      K,                                                                     \
+      lda,                                                                   \
+      ldb,                                                                   \
       ldc);
 
-template <typename scalar_t, bool has_bias>
+template <typename scalar_t, typename output_t, bool has_bias>
 struct brgemm {
   static inline void apply(
       const scalar_t* __restrict__ A,
       const scalar_t* __restrict__ B,
-      scalar_t* __restrict__ C,
+      output_t* __restrict__ C,
       float* __restrict__ Ctmp,
       const float* __restrict__ bias,
       int64_t M,
@@ -304,6 +322,13 @@ struct brgemm {
       int64_t ldb,
       int64_t ldc) {
     constexpr int BLOCK_N = block_size_n();
+    if constexpr (std::is_same_v<output_t, float> && !has_bias) {
+      // BRGEMM accumulates in FP32, so write directly into the FP32 output.
+      // Reduced-precision outputs and bias post-op paths still use Ctmp.
+      at::native::cpublas::brgemm(M, N, K, lda, ldb, ldc, /* add_C */ false, A, B, C);
+      return;
+    }
+
     at::native::cpublas::brgemm(M, N, K, lda, ldb, BLOCK_N, /* add_C */ false, A, B, Ctmp);
 
     // copy from Ctmp to C
@@ -318,7 +343,7 @@ struct brgemm {
   static inline void apply(
       const float* __restrict__ A,
       const float* __restrict__ B,
-      scalar_t* __restrict__ C,
+      output_t* __restrict__ C,
       float* __restrict__ Ctmp,
       const float* __restrict__ bias,
       int64_t M,
@@ -332,11 +357,11 @@ struct brgemm {
   }
 };
 
-template <typename scalar_t, bool has_bias>
+template <typename scalar_t, typename output_t, bool has_bias>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
     const scalar_t* __restrict__ B,
-    scalar_t* __restrict__ C,
+    output_t* __restrict__ C,
     float* __restrict__ Ctmp,
     const float* __restrict__ bias,
     int64_t M,
@@ -347,7 +372,7 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg) {
   if (brg) {
-    brgemm<scalar_t, has_bias>::apply(A, B, C, Ctmp, bias, M, N, K, lda, ldb, ldc);
+    brgemm<scalar_t, output_t, has_bias>::apply(A, B, C, Ctmp, bias, M, N, K, lda, ldb, ldc);
     return;
   }
 
@@ -423,11 +448,11 @@ void tinygemm_kernel(
   }
 }
 
-template <typename scalar_t, bool has_bias>
+template <typename scalar_t, typename output_t, bool has_bias>
 void tinygemm_kernel(
     const float* __restrict__ A,
     const float* __restrict__ B,
-    scalar_t* __restrict__ C,
+    output_t* __restrict__ C,
     float* __restrict__ Ctmp,
     const float* __restrict__ bias,
     int64_t M,
@@ -439,15 +464,15 @@ void tinygemm_kernel(
     bool brg) {
   TORCH_CHECK(brg, "Expected to use fp32 brgemm for small N GEMM");
   if (brg) {
-    brgemm<scalar_t, has_bias>::apply(A, B, C, Ctmp, bias, M, N, K, lda, ldb, ldc);
+    brgemm<scalar_t, output_t, has_bias>::apply(A, B, C, Ctmp, bias, M, N, K, lda, ldb, ldc);
     return;
   }
   // TODO : add intrinsic path
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename output_t>
 void weight_packed_linear_kernel_impl(
-    scalar_t* __restrict__ out,
+    output_t* __restrict__ out,
     const scalar_t* __restrict__ mat1,
     const scalar_t* __restrict__ mat2,
     const float* __restrict__ bias,
@@ -475,7 +500,7 @@ void weight_packed_linear_kernel_impl(
         int64_t nb_start = nb * BLOCK_N;
         int64_t nb_size = std::min(N - nb_start, BLOCK_N);
 
-        tinygemm_kernel<scalar_t, has_bias>(
+        tinygemm_kernel<scalar_t, output_t, has_bias>(
             /*   A */ mat1 + mb_start * mat1_strideM,
             /*   B */ mat2 + nb_start * K /* nb * BLOCK_N * K */,
             /*   C */ out + mb_start * out_strideM + nb_start,
@@ -497,9 +522,9 @@ void weight_packed_linear_kernel_impl(
   });
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename output_t>
 void weight_packed_linear_kernel_impl(
-    scalar_t* __restrict__ out,
+    output_t* __restrict__ out,
     const scalar_t* __restrict__ mat1,
     const float* __restrict__ mat2,
     const float* __restrict__ bias,
@@ -530,7 +555,7 @@ void weight_packed_linear_kernel_impl(
         for (int64_t m = 0; m < mb_size; ++m) {
           copy_stub<scalar_t>(Atmp + m * K, mat1 + mb_start * mat1_strideM + m * K, K);
         }
-        tinygemm_kernel<scalar_t, has_bias>(
+        tinygemm_kernel<scalar_t, output_t, has_bias>(
             /*   A */ Atmp,
             /*   B */ mat2 + nb_start * K /* nb * BLOCK_N * K */,
             /*   C */ out + mb_start * out_strideM + nb_start,
@@ -545,13 +570,17 @@ void weight_packed_linear_kernel_impl(
             /* brg */ use_brgemm);
 
         if (post_mul_mat != nullptr) {
-          for (int64_t m = 0; m < mb_size; ++m) {
-            scalar_sigmoid_and_mul<scalar_t, has_bias>(
-                out + mb_start * out_strideM + nb_start + m * out_strideM,
-                Ctmp + m * BLOCK_N,
-                bias + nb_start,
-                post_mul_mat + mb_start * out_strideM + m * out_strideM,
-                out_strideM);
+          if constexpr (std::is_same_v<output_t, scalar_t>) {
+            for (int64_t m = 0; m < mb_size; ++m) {
+              scalar_sigmoid_and_mul<scalar_t, has_bias>(
+                  out + mb_start * out_strideM + nb_start + m * out_strideM,
+                  Ctmp + m * BLOCK_N,
+                  bias + nb_start,
+                  post_mul_mat + mb_start * out_strideM + m * out_strideM,
+                  out_strideM);
+            }
+          } else {
+            TORCH_CHECK(false, "fused_linear_sigmoid_mul requires reduced-precision output");
           }
         } else {
           for (int64_t m = 0; m < mb_size; ++m) {
@@ -588,7 +617,7 @@ void tinygemm_kernel(
     int64_t ldb,
     int64_t ldc,
     bool brg) {
-  tinygemm_kernel<scalar_t, false>(A, B, C, Ctmp, nullptr, M, N, K, lda, ldb, ldc, brg);
+  tinygemm_kernel<scalar_t, scalar_t, false>(A, B, C, Ctmp, nullptr, M, N, K, lda, ldb, ldc, brg);
 }
 
 #define INSTANTIATE_TINYGEMM_TEMPLATE(TYPE) \
@@ -718,8 +747,12 @@ at::Tensor convert_scale_packed(at::Tensor& scale) {
 // bias : [N]
 // out  : [*, N]
 //
-at::Tensor
-weight_packed_linear(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at::Tensor>& bias, bool is_vnni) {
+at::Tensor weight_packed_linear_out_dtype(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    const std::optional<at::Tensor>& bias,
+    bool is_vnni,
+    const std::optional<at::ScalarType>& out_dtype) {
   auto packed_w = is_vnni ? mat2 : convert_weight_packed(mat2);
   bool use_fma_gemm = false;
   if (packed_w.scalar_type() == at::kFloat) {
@@ -741,7 +774,16 @@ weight_packed_linear(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at:
   }
 
   auto dispatch_type = mat1.scalar_type();
-  auto out = at::empty({M, N}, mat1.options());
+  auto output_type = out_dtype.value_or(dispatch_type);
+  if (out_dtype.has_value()) {
+    TORCH_CHECK(
+        dispatch_type == at::kBFloat16 && output_type == at::kFloat,
+        "weight_packed_linear only supports an explicit out_dtype for BF16 input with FP32 output");
+    TORCH_CHECK(
+        use_fma_gemm || packed_w.scalar_type() == at::kBFloat16,
+        "weight_packed_linear requires BF16 packed weight for FP32 output");
+  }
+  auto out = at::empty({M, N}, mat1.options().dtype(output_type));
   // strides
   int64_t out_strideM = out.stride(0);
   int64_t mat1_strideM = mat1.stride(-2);
@@ -754,34 +796,66 @@ weight_packed_linear(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at:
   }
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(dispatch_type, "weight_packed_linear_kernel_impl", [&] {
-    if (use_fma_gemm) {
-      weight_packed_linear_kernel_impl<scalar_t>(
-          out.data_ptr<scalar_t>(),
-          mat1.data_ptr<scalar_t>(),
-          packed_w.data_ptr<float>(),
-          bias_data,
-          nullptr,
-          M,
-          N,
-          K,
-          mat1_strideM,
-          out_strideM);
+    if (output_type == at::kFloat) {
+      if (use_fma_gemm) {
+        weight_packed_linear_kernel_impl<scalar_t, float>(
+            out.data_ptr<float>(),
+            mat1.data_ptr<scalar_t>(),
+            packed_w.data_ptr<float>(),
+            bias_data,
+            nullptr,
+            M,
+            N,
+            K,
+            mat1_strideM,
+            out_strideM);
+      } else {
+        weight_packed_linear_kernel_impl<scalar_t, float>(
+            out.data_ptr<float>(),
+            mat1.data_ptr<scalar_t>(),
+            packed_w.data_ptr<scalar_t>(),
+            bias_data,
+            M,
+            N,
+            K,
+            mat1_strideM,
+            out_strideM);
+      }
     } else {
-      weight_packed_linear_kernel_impl<scalar_t>(
-          out.data_ptr<scalar_t>(),
-          mat1.data_ptr<scalar_t>(),
-          packed_w.data_ptr<scalar_t>(),
-          bias_data,
-          M,
-          N,
-          K,
-          mat1_strideM,
-          out_strideM);
+      if (use_fma_gemm) {
+        weight_packed_linear_kernel_impl<scalar_t, scalar_t>(
+            out.data_ptr<scalar_t>(),
+            mat1.data_ptr<scalar_t>(),
+            packed_w.data_ptr<float>(),
+            bias_data,
+            nullptr,
+            M,
+            N,
+            K,
+            mat1_strideM,
+            out_strideM);
+      } else {
+        weight_packed_linear_kernel_impl<scalar_t, scalar_t>(
+            out.data_ptr<scalar_t>(),
+            mat1.data_ptr<scalar_t>(),
+            packed_w.data_ptr<scalar_t>(),
+            bias_data,
+            M,
+            N,
+            K,
+            mat1_strideM,
+            out_strideM);
+      }
     }
   });
 
   input_sizes[ndim - 1] = N;
   return out.view(input_sizes);
+}
+
+at::Tensor
+weight_packed_linear(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at::Tensor>& bias, bool is_vnni) {
+  return weight_packed_linear_out_dtype(mat1, mat2, bias, is_vnni, std::nullopt);
 }
 
 // mat1         : [M, K]
