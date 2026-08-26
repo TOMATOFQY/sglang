@@ -124,22 +124,24 @@ class TestGemm(CustomTestCase):
             )
             return legacy, fp32
 
-        M, N, K = 3, 64, 32
-        meta_mat1 = torch.empty((M, K), dtype=torch.bfloat16, device="meta")
+        B, M, N, K = 2, 3, 64, 32
+        meta_mat1 = torch.empty((B, M, K), dtype=torch.bfloat16, device="meta")
         meta_mat2 = torch.empty((N, K), dtype=torch.bfloat16, device="meta")
         meta_legacy, meta_fp32 = linear_outputs(meta_mat1, meta_mat2)
-        self.assertEqual(meta_legacy.shape, (M, N))
+        self.assertEqual(meta_legacy.shape, (B, M, N))
         self.assertEqual(meta_legacy.dtype, torch.bfloat16)
-        self.assertEqual(meta_fp32.shape, (M, N))
+        self.assertEqual(meta_fp32.shape, (B, M, N))
         self.assertEqual(meta_fp32.dtype, torch.float32)
 
         compiled = torch.compile(linear_outputs, backend="eager", fullgraph=True)
-        mat1 = torch.randn((M, K), dtype=torch.bfloat16)
+        mat1 = torch.randn((B, M, K), dtype=torch.bfloat16)
         mat2 = torch.randn((N, K), dtype=torch.bfloat16)
         legacy, fp32 = compiled(mat1, mat2)
         ref = torch.matmul(mat1.float(), mat2.float().t())
 
+        self.assertEqual(legacy.shape, (B, M, N))
         self.assertEqual(legacy.dtype, torch.bfloat16)
+        self.assertEqual(fp32.shape, (B, M, N))
         self.assertEqual(fp32.dtype, torch.float32)
         torch.testing.assert_close(
             legacy, ref.bfloat16(), atol=precision[torch.bfloat16], rtol=0

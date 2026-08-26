@@ -346,9 +346,10 @@ def register_fake_ops(tp_size: int):
 
     @register_cpu_compile_fake("weight_packed_linear")
     def _(mat1, mat2, bias, is_vnni, out_dtype=None):
-        M = mat1.shape[0]
         N = get_n_size(mat2, is_vnni)
-        return mat1.new_empty(M, N, dtype=out_dtype or mat1.dtype)
+        output_shape = (*mat1.shape[:-1], N)
+        output_dtype = mat1.dtype if out_dtype is None else out_dtype
+        return mat1.new_empty(output_shape, dtype=output_dtype)
 
     @register_cpu_compile_fake("per_token_quant_int8_cpu")
     def _(input):
