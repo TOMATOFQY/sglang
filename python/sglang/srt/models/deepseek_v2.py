@@ -513,7 +513,13 @@ class MoEGate(nn.Module):
                 self.weight,
                 None,  # bias
                 True,  # is_vnni
+                out_dtype=torch.float32,
             )
+
+        # FP32 router weights are deliberately left unpacked by PackWeightMethod.
+        # Keep them in FP32 instead of downcasting them just to enter the AMX path.
+        if _is_cpu and self.weight.dtype == torch.float32:
+            return F.linear(hidden_states.float(), self.weight, None)
 
         if get_exec().deterministic.enable_deterministic_inference:
             return F.linear(hidden_states, self.weight, None)
